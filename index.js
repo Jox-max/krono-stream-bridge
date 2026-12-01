@@ -1,4 +1,6 @@
 const express = require("express");
+const fs = require("fs");
+const path = require("path");
 const { TelegramClient } = require("telegram");
 const { StringSession } = require("telegram/sessions");
 
@@ -14,6 +16,7 @@ const client = new TelegramClient(new StringSession(""), API_ID, API_HASH, {
 });
 
 let cachedChannel = null;
+const downloading = new Map();
 
 client.addEventHandler((update) => {
   if (update.chats && update.chats.length) {
@@ -37,59 +40,56 @@ app.get("/", (_, res) => {
   res.send("Krono_Anime Stream Bridge activo. Usa /stream/<message_id>.mp4");
 });
 
+async function ensureCached(messageId) {
+  const filePath = path.join("/tmp", `${messageId}.mp4`);
+  if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) {
+    return filePath;
+  }
+
+  if (downloading.has(messageId)) {
+    return downloading.get(messageId);
+  }
+
+  const task = (async () => {
+    try {
+      const target = cachedChannel || Number(CHANNEL_ID);
+      const messages = await client.getMessages(target, { ids: [messageId] });
+      const msg = messages[0];
+      if (!msg || !msg.media) return null;
+
+      const doc = msg.media.document || msg.media.video;
+      if (!doc) return null;
+
+      const tempPath = `${filePath}.part`;
+      await client.downloadMedia(msg.media, {
+        outputFile: tempPath,
+        workers: 4,
+      });
+      fs.renameSync(tempPath, filePath);
+      return filePath;
+    } finally {
+      downloading.delete(messageId);
+    }
+  })();
+
+  downloading.set(messageId, task);
+  return task;
+}
+
 app.get("/stream/:id", async (req, res) => {
   try {
     const messageId = Number(req.params.id.replace(/\.mp4$/i, ""));
     if (!messageId) return res.status(400).send("ID inválido");
 
-    const target = cachedChannel || Number(CHANNEL_ID);
-    const messages = await client.getMessages(target, { ids: [messageId] });
-    const msg = messages[0];
-    if (!msg || !msg.media) return res.status(404).send("Video no encontrado");
+    const filePath = await ensureCached(messageId);
+    if (!filePath) return res.status(404).send("Video no encontrado");
 
-    const doc = msg.media.document || msg.media.video;
-    if (!doc) return res.status(404).send("El mensaje no contiene un archivo de video");
-
-    const fileSize = Number(doc.size);
-    const mimeType = doc.mimeType || "video/mp4";
-    const range = req.headers.range;
-
-    let start = 0;
-    let end = fileSize - 1;
-    let status = 200;
-
-    if (range) {
-      const parts = range.replace(/bytes=/, "").split("-");
-      start = parseInt(parts[0], 10);
-      end = parts[1] ? parseInt(parts[1], 10) : Math.min(start + 2 * 1024 * 1024 - 1, fileSize - 1);
-      status = 206;
-    }
-
-    const chunkSize = end - start + 1;
-    const headers = {
-      "Content-Type": mimeType,
-      "Accept-Ranges": "bytes",
-      "Content-Length": chunkSize,
-      "Cache-Control": "public, max-age=3600",
-    };
-
-    if (status === 206) {
-      headers["Content-Range"] = `bytes ${start}-${end}/${fileSize}`;
-    }
-
-    res.writeHead(status, headers);
-    if (req.method === "HEAD") return res.end();
-
-    for await (const chunk of client.iterDownload({
-      file: msg.media,
-      offset: BigInt(start),
-      limit: chunkSize,
-      requestSize: 128 * 1024,
-    })) {
-      if (res.destroyed || res.writableEnded) break;
-      res.write(chunk);
-    }
-    res.end();
+    res.sendFile(filePath, {
+      headers: {
+        "Content-Type": "video/mp4",
+        "Cache-Control": "public, max-age=86400",
+      },
+    });
   } catch (err) {
     console.error(err);
     if (!res.headersSent) res.status(500).send("Error al transmitir el video");
