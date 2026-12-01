@@ -13,6 +13,18 @@ const client = new TelegramClient(new StringSession(""), API_ID, API_HASH, {
   connectionRetries: 5,
 });
 
+let cachedChannel = null;
+
+client.addEventHandler((update) => {
+  if (update.chats && update.chats.length) {
+    for (const chat of update.chats) {
+      if (`-100${chat.id}` === String(CHANNEL_ID)) {
+        cachedChannel = chat;
+      }
+    }
+  }
+});
+
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
@@ -30,7 +42,8 @@ app.get("/stream/:id", async (req, res) => {
     const messageId = Number(req.params.id.replace(/\.mp4$/i, ""));
     if (!messageId) return res.status(400).send("ID inválido");
 
-    const messages = await client.getMessages(CHANNEL_ID, { ids: [messageId] });
+    const target = cachedChannel || Number(CHANNEL_ID);
+    const messages = await client.getMessages(target, { ids: [messageId] });
     const msg = messages[0];
     if (!msg || !msg.media) return res.status(404).send("Video no encontrado");
 
@@ -48,7 +61,7 @@ app.get("/stream/:id", async (req, res) => {
     if (range) {
       const parts = range.replace(/bytes=/, "").split("-");
       start = parseInt(parts[0], 10);
-      end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      end = parts[1] ? parseInt(parts[1], 10) : Math.min(start + 2 * 1024 * 1024 - 1, fileSize - 1);
       status = 206;
     }
 
@@ -65,14 +78,15 @@ app.get("/stream/:id", async (req, res) => {
     }
 
     res.writeHead(status, headers);
+    if (req.method === "HEAD") return res.end();
 
     for await (const chunk of client.iterDownload({
       file: msg.media,
       offset: BigInt(start),
       limit: chunkSize,
-      requestSize: 512 * 1024,
+      requestSize: 128 * 1024,
     })) {
-      if (res.destroyed) break;
+      if (res.destroyed || res.writableEnded) break;
       res.write(chunk);
     }
     res.end();
@@ -84,6 +98,7 @@ app.get("/stream/:id", async (req, res) => {
 
 (async () => {
   await client.start({ botAuthToken: BOT_TOKEN });
+  await client.getDialogs().catch(() => {});
   console.log("Bot MTProto conectado a Telegram");
   app.listen(PORT, () => console.log(`Servidor escuchando en puerto ${PORT}`));
 })();
